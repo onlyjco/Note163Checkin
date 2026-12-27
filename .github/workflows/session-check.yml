@@ -1,0 +1,97 @@
+name: Note163 session check
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check sync response without printing secrets
+        env:
+          CONF: ${{ secrets.CONF }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, http.client, re
+          from http.cookies import SimpleCookie
+          from email.utils import parsedate_to_datetime
+          from datetime import datetime, timezone
+
+          def field(obj, key):
+              return next((v for k,v in obj.items() if k.lower()==key.lower()), None)
+
+          def probe(raw):
+              if not raw or not isinstance(raw,str) or re.search(r'[\r\n\x00]',raw):
+                  print("COOKIE_MISSING_OR_INVALID")
+                  return False
+              known = ("YNOTE_SESS","YNOTE_PERS","YNOTE_LOGIN","YNOTE_CSTK","JSESSIONID")
+              old = dict(p.strip().split("=",1) for p in raw.split(";") if "=" in p)
+              print("present:", ",".join(k for k in known if k in old) or "none-known")
+              conn = http.client.HTTPSConnection("note.youdao.com",timeout=15)
+              try:
+                  conn.request("POST","/yws/api/daupromotion?method=sync",body=b"",
+                               headers={"Cookie":raw,"User-Agent":"ynote-android"})
+                  r = conn.getresponse()
+                  headers = r.headers.get_all("Set-Cookie", [])
+                  print("HTTP",r.status,"Set-Cookie count",len(headers))
+                  for line in headers:
+                      jar = SimpleCookie()
+                      jar.load(line)
+                      for key in known:
+                          if key not in jar: continue
+                          m=jar[key]
+                          ttl="unspecified"
+                          try:
+                              if m["max-age"]: ttl=int(m["max-age"])
+                              elif m["expires"]: ttl=int((parsedate_to_datetime(m["expires"])-datetime.now(timezone.utc)).total_seconds())
+                          except Exception: ttl="unknown"
+                          state="new" if key not in old else "same" if m.value==old[key] else "changed"
+                          if not m.value or (isinstance(ttl,int) and ttl<=0): state="deleted"
+                          print(key,state,"ttl_seconds",ttl if type(ttl)!=int or abs(ttl)<10**11 else "unknown")
+                  body=r.read(131072).decode("utf-8","replace")
+                  print("original_error_match", "error" in body.lower())
+                  if "safetoken error" in body.lower():
+                      print("SAFE_TOKEN_ERROR")
+                      return False
+                  if 300<=r.status<400:
+                      print("REDIRECT_NOT_FOLLOWED")
+                      return False
+                  if r.status in (401,403):
+                      print("ACCESS_DENIED")
+                      return False
+                  if r.status!=200:
+                      print("HTTP_FAILURE")
+                      return False
+                  try: data=json.loads(body)
+                  except ValueError: data=None
+                  if not isinstance(data,dict):
+                      print("UNEXPECTED_BODY")
+                      return False
+                  for k in ("errorCode","code","error"):
+                      v=field(data,k)
+                      if type(v) is int and abs(v)<1000000: print(k,v)
+                  if any(field(data,k) not in (None,False,0,"0","") for k in ("error","errorCode")):
+                      print("BUSINESS_ERROR_OR_UNKNOWN")
+                      return False
+                  if type(field(data,"rewardSpace")) in (int,float):
+                      print("SYNC_REWARD_FIELD_PRESENT")
+                      return True
+                  print("UNKNOWN_JSON")
+                  return False
+              finally: conn.close()
+
+          try:
+              users=field(json.loads(os.environ.pop("CONF")),"Users")
+              if not isinstance(users,list) or not users: raise ValueError()
+          except Exception: raise SystemExit("Check CONF JSON and Users list")
+          ok=True
+          for i,u in enumerate(users,1):
+              print("Account",i)
+              try: ok=probe(field(u,"Cookie")) and ok
+              except Exception:
+                  print("REQUEST_OR_PARSE_FAILURE")
+                  ok=False
+          raise SystemExit(0 if ok else 1)
+          PY
